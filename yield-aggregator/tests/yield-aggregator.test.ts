@@ -841,4 +841,344 @@ describe("Yield Aggregator Contract", () => {
       expect(result).toBeList([Cl.uint(1), Cl.uint(2)]);
     });
   });
+
+  describe("Withdrawal and Fee Tests", () => {
+    beforeEach(() => {
+      // Create a test vault and make a deposit for withdrawal tests
+      simnet.callPublicFn(
+        contractName,
+        "create-vault",
+        [
+          Cl.stringAscii("Test Withdrawal Vault"),
+          Cl.uint(2), // Balanced risk level
+          Cl.uint(1000000) // 1 STX minimum deposit
+        ],
+        deployer
+      );
+      
+      // Make initial deposit
+      simnet.callPublicFn(
+        contractName,
+        "deposit",
+        [Cl.uint(1), Cl.uint(10000000)], // 10 STX
+        wallet1
+      );
+    });
+
+    it("should allow partial withdrawal with correct fee calculation", () => {
+      const sharesToWithdraw = 3000000; // 3 shares (30% of 10 STX position)
+      const expectedAssets = 3000000; // Should be 1:1 ratio initially
+      const platformFeeRate = 50; // 0.5%
+      const expectedFee = Math.floor((expectedAssets * platformFeeRate) / 10000);
+      const expectedNetWithdrawal = expectedAssets - expectedFee;
+      
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "withdraw",
+        [Cl.uint(1), Cl.uint(sharesToWithdraw)],
+        wallet1
+      );
+      
+      expect(result).toBeOk(Cl.uint(expectedNetWithdrawal));
+      
+      // Check updated user position
+      const { result: position } = simnet.callReadOnlyFn(
+        contractName,
+        "get-user-position",
+        [Cl.uint(1), Cl.standardPrincipal(wallet1)],
+        deployer
+      );
+      
+      expect(position).toBeSome(
+        Cl.tuple({
+          shares: Cl.uint(7000000), // 10M - 3M withdrawn
+          "deposited-at": Cl.uint(simnet.blockHeight),
+          "last-compound": Cl.uint(simnet.blockHeight),
+          "total-deposited": Cl.uint(10000000),
+          "total-withdrawn": Cl.uint(expectedNetWithdrawal)
+        })
+      );
+      
+      // Check vault totals updated
+      const { result: vaultInfo } = simnet.callReadOnlyFn(
+        contractName,
+        "get-vault-info",
+        [Cl.uint(1)],
+        deployer
+      );
+      
+      expect(vaultInfo).toBeSome(
+        Cl.tuple({
+          name: Cl.stringAscii("Test Withdrawal Vault"),
+          asset: Cl.contractPrincipal(deployer, "stx-token"),
+          "total-shares": Cl.uint(7000000), // Reduced by withdrawn shares
+          "total-assets": Cl.uint(7000000), // Reduced by withdrawn assets
+          "strategy-id": Cl.uint(1),
+          "risk-level": Cl.uint(2),
+          "min-deposit": Cl.uint(1000000),
+          "is-active": Cl.bool(true),
+          "created-at": Cl.uint(simnet.blockHeight),
+          "last-harvest": Cl.uint(simnet.blockHeight)
+        })
+      );
+    });
+
+    it("should allow full withdrawal and remove user position", () => {
+      const allShares = 10000000; // All shares
+      const platformFeeRate = 50; // 0.5%
+      const expectedFee = Math.floor((allShares * platformFeeRate) / 10000);
+      const expectedNetWithdrawal = allShares - expectedFee;
+      
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "withdraw",
+        [Cl.uint(1), Cl.uint(allShares)],
+        wallet1
+      );
+      
+      expect(result).toBeOk(Cl.uint(expectedNetWithdrawal));
+      
+      // Check user position is removed
+      const { result: position } = simnet.callReadOnlyFn(
+        contractName,
+        "get-user-position",
+        [Cl.uint(1), Cl.standardPrincipal(wallet1)],
+        deployer
+      );
+      
+      expect(position).toBeNone();
+      
+      // Check vault totals are zero
+      const { result: vaultInfo } = simnet.callReadOnlyFn(
+        contractName,
+        "get-vault-info",
+        [Cl.uint(1)],
+        deployer
+      );
+      
+      expect(vaultInfo).toBeSome(
+        Cl.tuple({
+          name: Cl.stringAscii("Test Withdrawal Vault"),
+          asset: Cl.contractPrincipal(deployer, "stx-token"),
+          "total-shares": Cl.uint(0),
+          "total-assets": Cl.uint(0),
+          "strategy-id": Cl.uint(1),
+          "risk-level": Cl.uint(2),
+          "min-deposit": Cl.uint(1000000),
+          "is-active": Cl.bool(true),
+          "created-at": Cl.uint(simnet.blockHeight),
+          "last-harvest": Cl.uint(simnet.blockHeight)
+        })
+      );
+    });
+
+    it("should reject withdrawal of more shares than owned", () => {
+      const tooManyShares = 15000000; // More than the 10M deposited
+      
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "withdraw",
+        [Cl.uint(1), Cl.uint(tooManyShares)],
+        wallet1
+      );
+      
+      expect(result).toBeErr(Cl.uint(207)); // ERR_WITHDRAWAL_TOO_LARGE
+    });
+
+    it("should reject zero amount withdrawal", () => {
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "withdraw",
+        [Cl.uint(1), Cl.uint(0)],
+        wallet1
+      );
+      
+      expect(result).toBeErr(Cl.uint(202)); // ERR_INVALID_AMOUNT
+    });
+
+    it("should reject withdrawal from non-existent vault", () => {
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "withdraw",
+        [Cl.uint(999), Cl.uint(1000000)],
+        wallet1
+      );
+      
+      expect(result).toBeErr(Cl.uint(203)); // ERR_VAULT_NOT_FOUND
+    });
+
+    it("should reject withdrawal when user has no position", () => {
+      // Try to withdraw from a user who never deposited
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "withdraw",
+        [Cl.uint(1), Cl.uint(1000000)],
+        deployer // deployer never deposited to vault 1
+      );
+      
+      expect(result).toBeErr(Cl.uint(201)); // ERR_INSUFFICIENT_BALANCE
+    });
+
+    it("should update platform TVL after withdrawal", () => {
+      const initialTVL = 10000000; // 10 STX from initial deposit
+      const sharesToWithdraw = 3000000; // 3 STX worth
+      const assetsWithdrawn = 3000000;
+      const expectedNewTVL = initialTVL - assetsWithdrawn;
+      
+      simnet.callPublicFn(
+        contractName,
+        "withdraw",
+        [Cl.uint(1), Cl.uint(sharesToWithdraw)],
+        wallet1
+      );
+      
+      const { result } = simnet.callReadOnlyFn(
+        contractName,
+        "get-platform-stats",
+        [],
+        deployer
+      );
+      
+      expect(result).toBeOk(
+        Cl.tuple({
+          "total-value-locked": Cl.uint(expectedNewTVL),
+          "total-vaults": Cl.uint(1),
+          "total-strategies": Cl.uint(3),
+          "platform-fee-rate": Cl.uint(50),
+          "emergency-pause": Cl.bool(false)
+        })
+      );
+    });
+
+    it("should prevent withdrawal during emergency pause", () => {
+      // Enable emergency pause
+      simnet.callPublicFn(
+        contractName,
+        "toggle-emergency-pause",
+        [],
+        deployer
+      );
+      
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "withdraw",
+        [Cl.uint(1), Cl.uint(1000000)],
+        wallet1
+      );
+      
+      expect(result).toBeErr(Cl.uint(205)); // ERR_VAULT_PAUSED
+    });
+
+    it("should handle fee calculation correctly with different platform fees", () => {
+      // Set a higher platform fee (2%)
+      simnet.callPublicFn(
+        contractName,
+        "set-platform-fee",
+        [Cl.uint(200)], // 2%
+        deployer
+      );
+      
+      const sharesToWithdraw = 5000000; // 5 STX worth
+      const expectedAssets = 5000000;
+      const platformFeeRate = 200; // 2%
+      const expectedFee = Math.floor((expectedAssets * platformFeeRate) / 10000);
+      const expectedNetWithdrawal = expectedAssets - expectedFee;
+      
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "withdraw",
+        [Cl.uint(1), Cl.uint(sharesToWithdraw)],
+        wallet1
+      );
+      
+      expect(result).toBeOk(Cl.uint(expectedNetWithdrawal));
+    });
+
+    it("should handle withdrawal with multiple users correctly", () => {
+      // Add second user deposit
+      simnet.callPublicFn(
+        contractName,
+        "deposit",
+        [Cl.uint(1), Cl.uint(20000000)], // 20 STX
+        deployer
+      );
+      
+      // Now vault has 30 STX total (10 from wallet1, 20 from deployer)
+      // wallet1 has 10M shares out of 30M total shares
+      
+      const sharesToWithdraw = 5000000; // wallet1 withdraws 5M shares
+      
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "withdraw",
+        [Cl.uint(1), Cl.uint(sharesToWithdraw)],
+        wallet1
+      );
+      
+      // Should withdraw 5 STX worth (5M shares * 30M assets / 30M total shares)
+      const expectedAssets = 5000000;
+      const platformFeeRate = 50; // 0.5% (reset to default)
+      const expectedFee = Math.floor((expectedAssets * platformFeeRate) / 10000);
+      const expectedNetWithdrawal = expectedAssets - expectedFee;
+      
+      expect(result).toBeOk(Cl.uint(expectedNetWithdrawal));
+      
+      // Check vault still has deployer's full position
+      const { result: deployerPosition } = simnet.callReadOnlyFn(
+        contractName,
+        "get-user-position",
+        [Cl.uint(1), Cl.standardPrincipal(deployer)],
+        deployer
+      );
+      
+      expect(deployerPosition).toBeSome(
+        Cl.tuple({
+          shares: Cl.uint(20000000), // deployer's shares unchanged
+          "deposited-at": Cl.uint(simnet.blockHeight),
+          "last-compound": Cl.uint(simnet.blockHeight),
+          "total-deposited": Cl.uint(20000000),
+          "total-withdrawn": Cl.uint(0)
+        })
+      );
+    });
+
+    it("should calculate user vault value correctly after partial withdrawal", () => {
+      // Make partial withdrawal
+      simnet.callPublicFn(
+        contractName,
+        "withdraw",
+        [Cl.uint(1), Cl.uint(3000000)], // Withdraw 3M shares
+        wallet1
+      );
+      
+      // User should have 7M shares remaining out of 7M total
+      const { result } = simnet.callReadOnlyFn(
+        contractName,
+        "get-user-vault-value",
+        [Cl.uint(1), Cl.standardPrincipal(wallet1)],
+        deployer
+      );
+      
+      expect(result).toBeUint(7000000); // 7 STX worth remaining
+    });
+
+    it("should return 0 vault value after full withdrawal", () => {
+      // Make full withdrawal
+      simnet.callPublicFn(
+        contractName,
+        "withdraw",
+        [Cl.uint(1), Cl.uint(10000000)], // Withdraw all shares
+        wallet1
+      );
+      
+      const { result } = simnet.callReadOnlyFn(
+        contractName,
+        "get-user-vault-value",
+        [Cl.uint(1), Cl.standardPrincipal(wallet1)],
+        deployer
+      );
+      
+      expect(result).toBeUint(0); // No value remaining
+    });
+  });
 });
