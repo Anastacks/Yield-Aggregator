@@ -179,4 +179,330 @@ describe("Yield Aggregator Contract", () => {
       expect(result).toBeUint(0);
     });
   });
+
+  describe("Vault Creation and Management", () => {
+    it("should allow admin to create a conservative vault", () => {
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "create-vault",
+        [
+          Cl.stringAscii("Conservative STX Vault"),
+          Cl.uint(1), // Conservative risk level
+          Cl.uint(1000000) // 1 STX minimum deposit
+        ],
+        deployer
+      );
+      
+      expect(result).toBeOk(Cl.uint(1)); // First vault should have ID 1
+      
+      // Verify vault was created correctly
+      const { result: vaultInfo } = simnet.callReadOnlyFn(
+        contractName,
+        "get-vault-info",
+        [Cl.uint(1)],
+        deployer
+      );
+      
+      expect(vaultInfo).toBeSome(
+        Cl.tuple({
+          name: Cl.stringAscii("Conservative STX Vault"),
+          asset: Cl.contractPrincipal(deployer, "stx-token"),
+          "total-shares": Cl.uint(0),
+          "total-assets": Cl.uint(0),
+          "strategy-id": Cl.uint(2), // Should use conservative strategy (Lending)
+          "risk-level": Cl.uint(1),
+          "min-deposit": Cl.uint(1000000),
+          "is-active": Cl.bool(true),
+          "created-at": Cl.uint(simnet.blockHeight),
+          "last-harvest": Cl.uint(simnet.blockHeight)
+        })
+      );
+    });
+
+    it("should allow admin to create a balanced vault", () => {
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "create-vault",
+        [
+          Cl.stringAscii("Balanced STX Vault"),
+          Cl.uint(2), // Balanced risk level
+          Cl.uint(5000000) // 5 STX minimum deposit
+        ],
+        deployer
+      );
+      
+      expect(result).toBeOk(Cl.uint(1)); // Should be vault ID 1
+      
+      // Check vault uses balanced strategy
+      const { result: vaultInfo } = simnet.callReadOnlyFn(
+        contractName,
+        "get-vault-info",
+        [Cl.uint(1)],
+        deployer
+      );
+      
+      expect(vaultInfo).toBeSome(
+        Cl.tuple({
+          name: Cl.stringAscii("Balanced STX Vault"),
+          asset: Cl.contractPrincipal(deployer, "stx-token"),
+          "total-shares": Cl.uint(0),
+          "total-assets": Cl.uint(0),
+          "strategy-id": Cl.uint(1), // Should use STX staking strategy
+          "risk-level": Cl.uint(2),
+          "min-deposit": Cl.uint(5000000),
+          "is-active": Cl.bool(true),
+          "created-at": Cl.uint(simnet.blockHeight),
+          "last-harvest": Cl.uint(simnet.blockHeight)
+        })
+      );
+    });
+
+    it("should allow admin to create an aggressive vault", () => {
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "create-vault",
+        [
+          Cl.stringAscii("Aggressive STX Vault"),
+          Cl.uint(3), // Aggressive risk level
+          Cl.uint(10000000) // 10 STX minimum deposit
+        ],
+        deployer
+      );
+      
+      expect(result).toBeOk(Cl.uint(1)); // Should be vault ID 1
+      
+      // Check vault uses aggressive strategy
+      const { result: vaultInfo } = simnet.callReadOnlyFn(
+        contractName,
+        "get-vault-info",
+        [Cl.uint(1)],
+        deployer
+      );
+      
+      expect(vaultInfo).toBeSome(
+        Cl.tuple({
+          name: Cl.stringAscii("Aggressive STX Vault"),
+          asset: Cl.contractPrincipal(deployer, "stx-token"),
+          "total-shares": Cl.uint(0),
+          "total-assets": Cl.uint(0),
+          "strategy-id": Cl.uint(1), // Should use STX staking strategy (first in aggressive list)
+          "risk-level": Cl.uint(3),
+          "min-deposit": Cl.uint(10000000),
+          "is-active": Cl.bool(true),
+          "created-at": Cl.uint(simnet.blockHeight),
+          "last-harvest": Cl.uint(simnet.blockHeight)
+        })
+      );
+    });
+
+    it("should prevent non-admin from creating vault", () => {
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "create-vault",
+        [
+          Cl.stringAscii("Unauthorized Vault"),
+          Cl.uint(1),
+          Cl.uint(1000000)
+        ],
+        wallet1
+      );
+      
+      expect(result).toBeErr(Cl.uint(200)); // ERR_NOT_AUTHORIZED
+    });
+
+    it("should reject invalid risk levels", () => {
+      const { result: tooLow } = simnet.callPublicFn(
+        contractName,
+        "create-vault",
+        [
+          Cl.stringAscii("Invalid Vault"),
+          Cl.uint(0), // Invalid risk level (too low)
+          Cl.uint(1000000)
+        ],
+        deployer
+      );
+      
+      expect(tooLow).toBeErr(Cl.uint(202)); // ERR_INVALID_AMOUNT
+      
+      const { result: tooHigh } = simnet.callPublicFn(
+        contractName,
+        "create-vault",
+        [
+          Cl.stringAscii("Invalid Vault"),
+          Cl.uint(4), // Invalid risk level (too high)
+          Cl.uint(1000000)
+        ],
+        deployer
+      );
+      
+      expect(tooHigh).toBeErr(Cl.uint(202)); // ERR_INVALID_AMOUNT
+    });
+
+    it("should update platform stats after vault creation", () => {
+      // Create a vault
+      simnet.callPublicFn(
+        contractName,
+        "create-vault",
+        [
+          Cl.stringAscii("Test Vault"),
+          Cl.uint(2),
+          Cl.uint(1000000)
+        ],
+        deployer
+      );
+      
+      // Check updated stats
+      const { result } = simnet.callReadOnlyFn(
+        contractName,
+        "get-platform-stats",
+        [],
+        deployer
+      );
+      
+      expect(result).toBeOk(
+        Cl.tuple({
+          "total-value-locked": Cl.uint(0), // No deposits yet
+          "total-vaults": Cl.uint(1), // One vault created
+          "total-strategies": Cl.uint(3),
+          "platform-fee-rate": Cl.uint(50),
+          "emergency-pause": Cl.bool(false)
+        })
+      );
+    });
+
+    it("should allow admin to add new admin", () => {
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "add-admin",
+        [Cl.standardPrincipal(wallet1)],
+        deployer
+      );
+      
+      expect(result).toBeOk(Cl.bool(true));
+      
+      // Verify wallet1 is now admin
+      const { result: isAdmin } = simnet.callReadOnlyFn(
+        contractName,
+        "is-user-admin",
+        [Cl.standardPrincipal(wallet1)],
+        deployer
+      );
+      
+      expect(isAdmin).toBeBool(true);
+    });
+
+    it("should prevent non-owner from adding admin", () => {
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "add-admin",
+        [Cl.standardPrincipal(wallet1)],
+        wallet1 // wallet1 trying to add admin (not owner)
+      );
+      
+      expect(result).toBeErr(Cl.uint(200)); // ERR_NOT_AUTHORIZED
+    });
+
+    it("should allow admin to set platform fee", () => {
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "set-platform-fee",
+        [Cl.uint(100)], // 1% fee
+        deployer
+      );
+      
+      expect(result).toBeOk(Cl.uint(100));
+      
+      // Verify fee was updated
+      const { result: stats } = simnet.callReadOnlyFn(
+        contractName,
+        "get-platform-stats",
+        [],
+        deployer
+      );
+      
+      expect(stats).toBeOk(
+        Cl.tuple({
+          "total-value-locked": Cl.uint(0),
+          "total-vaults": Cl.uint(0),
+          "total-strategies": Cl.uint(3),
+          "platform-fee-rate": Cl.uint(100), // Updated fee
+          "emergency-pause": Cl.bool(false)
+        })
+      );
+    });
+
+    it("should reject platform fee above 10%", () => {
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "set-platform-fee",
+        [Cl.uint(1001)], // 10.01% fee (too high)
+        deployer
+      );
+      
+      expect(result).toBeErr(Cl.uint(202)); // ERR_INVALID_AMOUNT
+    });
+
+    it("should allow admin to toggle emergency pause", () => {
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "toggle-emergency-pause",
+        [],
+        deployer
+      );
+      
+      expect(result).toBeOk(Cl.bool(true)); // Should return true (paused)
+      
+      // Verify emergency pause is active
+      const { result: stats } = simnet.callReadOnlyFn(
+        contractName,
+        "get-platform-stats",
+        [],
+        deployer
+      );
+      
+      expect(stats).toBeOk(
+        Cl.tuple({
+          "total-value-locked": Cl.uint(0),
+          "total-vaults": Cl.uint(0),
+          "total-strategies": Cl.uint(3),
+          "platform-fee-rate": Cl.uint(50),
+          "emergency-pause": Cl.bool(true) // Now paused
+        })
+      );
+      
+      // Toggle back to unpaused
+      const { result: unpause } = simnet.callPublicFn(
+        contractName,
+        "toggle-emergency-pause",
+        [],
+        deployer
+      );
+      
+      expect(unpause).toBeOk(Cl.bool(false)); // Should return false (unpaused)
+    });
+
+    it("should prevent vault creation when emergency paused", () => {
+      // First, enable emergency pause
+      simnet.callPublicFn(
+        contractName,
+        "toggle-emergency-pause",
+        [],
+        deployer
+      );
+      
+      // Try to create vault while paused
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "create-vault",
+        [
+          Cl.stringAscii("Paused Vault"),
+          Cl.uint(1),
+          Cl.uint(1000000)
+        ],
+        deployer
+      );
+      
+      expect(result).toBeErr(Cl.uint(205)); // ERR_VAULT_PAUSED
+    });
+  });
 });
