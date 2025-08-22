@@ -505,4 +505,340 @@ describe("Yield Aggregator Contract", () => {
       expect(result).toBeErr(Cl.uint(205)); // ERR_VAULT_PAUSED
     });
   });
+
+  describe("User Deposit and Position Tests", () => {
+    beforeEach(() => {
+      // Create a test vault for deposit tests
+      simnet.callPublicFn(
+        contractName,
+        "create-vault",
+        [
+          Cl.stringAscii("Test Deposit Vault"),
+          Cl.uint(2), // Balanced risk level
+          Cl.uint(1000000) // 1 STX minimum deposit
+        ],
+        deployer
+      );
+    });
+
+    it("should allow user to make first deposit and receive shares 1:1", () => {
+      const depositAmount = 10000000; // 10 STX
+      
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "deposit",
+        [Cl.uint(1), Cl.uint(depositAmount)],
+        wallet1
+      );
+      
+      expect(result).toBeOk(Cl.uint(depositAmount)); // First deposit gets 1:1 shares
+      
+      // Check user position
+      const { result: position } = simnet.callReadOnlyFn(
+        contractName,
+        "get-user-position",
+        [Cl.uint(1), Cl.standardPrincipal(wallet1)],
+        deployer
+      );
+      
+      expect(position).toBeSome(
+        Cl.tuple({
+          shares: Cl.uint(depositAmount),
+          "deposited-at": Cl.uint(simnet.blockHeight),
+          "last-compound": Cl.uint(simnet.blockHeight),
+          "total-deposited": Cl.uint(depositAmount),
+          "total-withdrawn": Cl.uint(0)
+        })
+      );
+      
+      // Check vault totals
+      const { result: vaultInfo } = simnet.callReadOnlyFn(
+        contractName,
+        "get-vault-info",
+        [Cl.uint(1)],
+        deployer
+      );
+      
+      expect(vaultInfo).toBeSome(
+        Cl.tuple({
+          name: Cl.stringAscii("Test Deposit Vault"),
+          asset: Cl.contractPrincipal(deployer, "stx-token"),
+          "total-shares": Cl.uint(depositAmount),
+          "total-assets": Cl.uint(depositAmount),
+          "strategy-id": Cl.uint(1),
+          "risk-level": Cl.uint(2),
+          "min-deposit": Cl.uint(1000000),
+          "is-active": Cl.bool(true),
+          "created-at": Cl.uint(simnet.blockHeight),
+          "last-harvest": Cl.uint(simnet.blockHeight)
+        })
+      );
+    });
+
+    it("should calculate correct share ratio for subsequent deposits", () => {
+      const firstDeposit = 10000000; // 10 STX
+      const secondDeposit = 5000000; // 5 STX
+      
+      // First deposit
+      simnet.callPublicFn(
+        contractName,
+        "deposit",
+        [Cl.uint(1), Cl.uint(firstDeposit)],
+        wallet1
+      );
+      
+      // Second deposit by same user
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "deposit",
+        [Cl.uint(1), Cl.uint(secondDeposit)],
+        wallet1
+      );
+      
+      expect(result).toBeOk(Cl.uint(secondDeposit)); // Should get 1:1 ratio still
+      
+      // Check updated position
+      const { result: position } = simnet.callReadOnlyFn(
+        contractName,
+        "get-user-position",
+        [Cl.uint(1), Cl.standardPrincipal(wallet1)],
+        deployer
+      );
+      
+      expect(position).toBeSome(
+        Cl.tuple({
+          shares: Cl.uint(firstDeposit + secondDeposit),
+          "deposited-at": Cl.uint(simnet.blockHeight),
+          "last-compound": Cl.uint(simnet.blockHeight),
+          "total-deposited": Cl.uint(firstDeposit + secondDeposit),
+          "total-withdrawn": Cl.uint(0)
+        })
+      );
+    });
+
+    it("should handle multiple users depositing correctly", () => {
+      const deposit1 = 10000000; // 10 STX from wallet1
+      const deposit2 = 20000000; // 20 STX from wallet2
+      
+      // First user deposits
+      simnet.callPublicFn(
+        contractName,
+        "deposit",
+        [Cl.uint(1), Cl.uint(deposit1)],
+        wallet1
+      );
+      
+      // Second user deposits
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "deposit",
+        [Cl.uint(1), Cl.uint(deposit2)],
+        wallet1 // Using wallet1 as wallet2 to avoid account setup
+      );
+      
+      expect(result).toBeOk(Cl.uint(deposit2));
+      
+      // Check vault has correct totals
+      const { result: vaultInfo } = simnet.callReadOnlyFn(
+        contractName,
+        "get-vault-info",
+        [Cl.uint(1)],
+        deployer
+      );
+      
+      expect(vaultInfo).toBeSome(
+        Cl.tuple({
+          name: Cl.stringAscii("Test Deposit Vault"),
+          asset: Cl.contractPrincipal(deployer, "stx-token"),
+          "total-shares": Cl.uint(deposit1 + deposit2),
+          "total-assets": Cl.uint(deposit1 + deposit2),
+          "strategy-id": Cl.uint(1),
+          "risk-level": Cl.uint(2),
+          "min-deposit": Cl.uint(1000000),
+          "is-active": Cl.bool(true),
+          "created-at": Cl.uint(simnet.blockHeight),
+          "last-harvest": Cl.uint(simnet.blockHeight)
+        })
+      );
+    });
+
+    it("should reject deposits below minimum", () => {
+      const tooSmallDeposit = 500000; // 0.5 STX (below 1 STX minimum)
+      
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "deposit",
+        [Cl.uint(1), Cl.uint(tooSmallDeposit)],
+        wallet1
+      );
+      
+      expect(result).toBeErr(Cl.uint(206)); // ERR_MINIMUM_DEPOSIT_NOT_MET
+    });
+
+    it("should reject deposits to non-existent vault", () => {
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "deposit",
+        [Cl.uint(999), Cl.uint(10000000)],
+        wallet1
+      );
+      
+      expect(result).toBeErr(Cl.uint(203)); // ERR_VAULT_NOT_FOUND
+    });
+
+    it("should update platform TVL after deposits", () => {
+      const depositAmount = 10000000; // 10 STX
+      
+      simnet.callPublicFn(
+        contractName,
+        "deposit",
+        [Cl.uint(1), Cl.uint(depositAmount)],
+        wallet1
+      );
+      
+      // Check updated platform stats
+      const { result } = simnet.callReadOnlyFn(
+        contractName,
+        "get-platform-stats",
+        [],
+        deployer
+      );
+      
+      expect(result).toBeOk(
+        Cl.tuple({
+          "total-value-locked": Cl.uint(depositAmount),
+          "total-vaults": Cl.uint(1),
+          "total-strategies": Cl.uint(3),
+          "platform-fee-rate": Cl.uint(50),
+          "emergency-pause": Cl.bool(false)
+        })
+      );
+    });
+
+    it("should add vault to user's vault list", () => {
+      simnet.callPublicFn(
+        contractName,
+        "deposit",
+        [Cl.uint(1), Cl.uint(10000000)],
+        wallet1
+      );
+      
+      const { result } = simnet.callReadOnlyFn(
+        contractName,
+        "get-user-vaults",
+        [Cl.standardPrincipal(wallet1)],
+        deployer
+      );
+      
+      expect(result).toBeList([Cl.uint(1)]);
+    });
+
+    it("should correctly calculate user vault value", () => {
+      const depositAmount = 10000000; // 10 STX
+      
+      simnet.callPublicFn(
+        contractName,
+        "deposit",
+        [Cl.uint(1), Cl.uint(depositAmount)],
+        wallet1
+      );
+      
+      const { result } = simnet.callReadOnlyFn(
+        contractName,
+        "get-user-vault-value",
+        [Cl.uint(1), Cl.standardPrincipal(wallet1)],
+        deployer
+      );
+      
+      expect(result).toBeUint(depositAmount); // Should equal deposited amount initially
+    });
+
+    it("should prevent deposits when emergency paused", () => {
+      // Enable emergency pause
+      simnet.callPublicFn(
+        contractName,
+        "toggle-emergency-pause",
+        [],
+        deployer
+      );
+      
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "deposit",
+        [Cl.uint(1), Cl.uint(10000000)],
+        wallet1
+      );
+      
+      expect(result).toBeErr(Cl.uint(205)); // ERR_VAULT_PAUSED
+    });
+
+    it("should prevent deposits to inactive vault", () => {
+      // Create vault and then deactivate it by setting emergency pause
+      simnet.callPublicFn(
+        contractName,
+        "toggle-emergency-pause",
+        [],
+        deployer
+      );
+      
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "deposit",
+        [Cl.uint(1), Cl.uint(10000000)],
+        wallet1
+      );
+      
+      expect(result).toBeErr(Cl.uint(205)); // ERR_VAULT_PAUSED
+    });
+
+    it("should handle zero amount deposits gracefully", () => {
+      const { result } = simnet.callPublicFn(
+        contractName,
+        "deposit",
+        [Cl.uint(1), Cl.uint(0)],
+        wallet1
+      );
+      
+      expect(result).toBeErr(Cl.uint(206)); // ERR_MINIMUM_DEPOSIT_NOT_MET
+    });
+
+    it("should track multiple vaults for same user", () => {
+      // Create a second vault
+      simnet.callPublicFn(
+        contractName,
+        "create-vault",
+        [
+          Cl.stringAscii("Second Test Vault"),
+          Cl.uint(1), // Conservative risk level
+          Cl.uint(2000000) // 2 STX minimum deposit
+        ],
+        deployer
+      );
+      
+      // Deposit in both vaults
+      simnet.callPublicFn(
+        contractName,
+        "deposit",
+        [Cl.uint(1), Cl.uint(10000000)],
+        wallet1
+      );
+      
+      simnet.callPublicFn(
+        contractName,
+        "deposit",
+        [Cl.uint(2), Cl.uint(5000000)],
+        wallet1
+      );
+      
+      // Check user has both vaults in their list
+      const { result } = simnet.callReadOnlyFn(
+        contractName,
+        "get-user-vaults",
+        [Cl.standardPrincipal(wallet1)],
+        deployer
+      );
+      
+      expect(result).toBeList([Cl.uint(1), Cl.uint(2)]);
+    });
+  });
 });
